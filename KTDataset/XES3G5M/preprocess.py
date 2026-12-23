@@ -1,63 +1,36 @@
-import pandas as pd
+"""Convert chronological, non-overlapping question-level XES records to KT blocks."""
+
+import argparse
+import csv
+from pathlib import Path
 
 
-def process_knowledge_tracing_csv(file_path):
-    # Read the CSV file with proper handling of quotes and column names
-    df = pd.read_csv(file_path, sep=',', quotechar='"')
-
-    # Initialize list to hold processed data
-    processed_data = []
-
-    # Process each row
-    for index, row in df.iterrows():
-        uid = row['uid']
-        questions = row['questions'].split(',')
-        concepts = row['concepts'].split(',')
-        responses = row['responses'].split(',')
-
-        ''' copy多skill情况
-        new_questions = []
-        new_concepts = []
-        new_responses = []
-
-        for q, c, r in zip(questions, concepts, responses):
-            split_concepts = c.split('_')
-            for sc in split_concepts:
-                new_questions.append(int(q))
-                new_concepts.append(int(sc))
-                new_responses.append(int(r))
-
-        num_questions = len(new_questions)
-
-        processed_data.append([num_questions, new_questions, new_concepts, new_responses])
-        '''
-        # 保留36_655情况
-        questions = list(map(int, questions))
-        responses = list(map(int, responses))
-
-        num_questions = len(questions)
-
-        processed_data.append([num_questions, questions, concepts, responses])
-
-    # Prepare the output format
-    output_data = []
-    for data in processed_data:
-        num_questions, questions, concepts, responses = data
-        output_data.append(str(num_questions))
-        output_data.append(','.join(map(str, questions)))
-        output_data.append(','.join(map(str, concepts)))
-        output_data.append(','.join(map(str, responses)))
-
-    # Write to the new CSV file
-    output_file_path = 'original_train_200.csv'
-    with open(output_file_path, 'w') as f:
-        for line in output_data:
-            f.write(line + '\n')
-
-    return output_file_path
+def process_knowledge_tracing_csv(file_path, output_path):
+    """Keep one response per attempt, even if an exercise has multiple concepts."""
+    output_path = Path(output_path)
+    ids_path = output_path.with_suffix(".ids")
+    if output_path.exists() or ids_path.exists() or output_path == ids_path:
+        raise FileExistsError("Choose new, distinct paths for the KT data and student IDs")
+    with open(file_path, newline="", encoding="utf-8-sig") as source:
+        reader = csv.DictReader(source)
+        if not {"uid", "questions", "concepts", "responses"}.issubset(reader.fieldnames or ()):
+            raise ValueError("Expected uid, questions, concepts and responses columns")
+        with output_path.open("x", encoding="utf-8") as out, ids_path.open("x", encoding="utf-8") as ids:
+            for i, row in enumerate(reader, 1):
+                uid = row["uid"].strip()
+                columns = [row[key].strip().strip(",") for key in ("questions", "concepts", "responses")]
+                sizes = [len(seq.split(",")) for seq in columns]
+                if not uid or len(uid.splitlines()) != 1 or len(set(sizes)) != 1:
+                    raise ValueError(f"Invalid question-level record {i}")
+                # Keep the source UID so fragments are grouped before splitting.
+                ids.write(uid + "\n")
+                out.write("\n".join([str(sizes[0]), *columns]) + "\n")
+    return output_path, ids_path
 
 
-# Process the CSV file
-file_path = './train_valid_sequences_quelevel.csv'
-output_file = process_knowledge_tracing_csv(file_path)
-
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("input", help="Question-level CSV with the original uid column")
+    parser.add_argument("output", help="New four-line CSV. Also writes an adjacent .ids file")
+    args = parser.parse_args()
+    process_knowledge_tracing_csv(args.input, args.output)

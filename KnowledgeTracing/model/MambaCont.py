@@ -1,165 +1,131 @@
-import json
+"""Causal MCKT and the shared sequence model used by MKT (chapter 4)."""
+
 import torch
 from torch import nn
-from mamba_ssm import Mamba
-from KnowledgeTracing.Constant import Constants as C
+
+from .AdptiveGRU import AdaptiveGRU
 from .Mamba.EXBimamba import ExBimamba
-from .AdptiveGRU import AdptiveGRU
 
-json_file_path = '../../KTDataset/assist2017/AS17_diff.json'
-# '../../KTDataset/XES3G5M/XES_diff.json'
 
-class MambaCont(nn.Module):
-    def __init__(self, emb_dim, input_size, num_layers, dropout_prob, d_state, ques_cont):
-        super(MambaCont, self).__init__()
-        with open(json_file_path, 'r') as json_file:
-            self.question_difficulty = json.load(json_file)
+class FeatureGate(nn.Module):
+    """Use an independent, input-dependent gate for each feature at each step."""
 
-        self.q_emb = nn.Embedding(C.QUES + 1, emb_dim)
-        self.qa_emb = nn.Embedding(2 * C.QUES + 1, emb_dim)
+    def __init__(self, dim):
+        super().__init__()
+        self.proj = nn.Linear(2 * dim, dim)
 
-        self.ques_cont = ques_cont
+    def forward(self, first, second):
+        gate = torch.sigmoid(self.proj(torch.cat((first, second), dim=-1)))
+        return gate * first + (1 - gate) * second
 
-        self.input_size = input_size
-        self.num_layers = num_layers
-        self.dropout_prob = dropout_prob
-        self.summary_attn = nn.Sequential(
-            nn.Linear(emb_dim, 1),  # [B,L,D] -> [B,L,1]
-            nn.Softmax(dim=1)
-        )
 
-        # BiMamba layers
-        self.mamba_layers = nn.ModuleList([
-            MambaLayer(
-                d_model=self.input_size,
-                d_state=d_state,
-                dropout=self.dropout_prob,
-                num_layers=self.num_layers,
-            ) for _ in range(self.num_layers)
-        ])
-        self.fc = nn.Linear(self.input_size, C.QUES)
-        self.fusion_fc = nn.Linear(emb_dim+768, emb_dim)
-        self.diff_emb = nn.Linear(1, emb_dim)
-        self.gru = AdptiveGRU(emb_dim=C.EMB_DIM, output_dim=C.EMB_DIM)
-        self.mix = MixingLayer(emb_dim)
-        self.summary_gate = nn.Linear(emb_dim, emb_dim)
+class PrefixAttention(nn.Module):
+    """Softmax-weighted summary of valid positions 1..t for each prediction."""
 
-        self.LayerNorm = nn.LayerNorm(emb_dim, eps=1e-12)
-        self.dropout = nn.Dropout(self.dropout_prob)
-
+    def __init__(self, dim):
+        super().__init__()
+        self.score = nn.Linear(dim, 1)
+        self.gate = nn.Linear(dim, dim)
         self.last_attn = None
+
+    def forward(self, h, valid):
+        scores = self.score(h).squeeze(-1)
+        if scores.dtype in (torch.float16, torch.bfloat16):
+            scores = scores.float()
+        scores = scores.masked_fill(~valid, torch.finfo(scores.dtype).min)
+        log_z = torch.logcumsumexp(scores, dim=1)
+        # The previous prefix retains 1 - exp(a_t)/Z_t of the new mass.
+        # Running this recurrence avoids a quadratic time-by-time attention matrix.
+        mass = (scores - log_z).exp().masked_fill(~valid, 0).to(h.dtype)
+        summary = torch.zeros_like(h[:, 0])
+        summaries = []
+        for t in range(h.size(1)):
+            summary = torch.lerp(summary, h[:, t], mass[:, t, None])
+            summaries.append(summary)
+        # For visualization only. These weights describe the last valid prefix.
+        self.last_attn = (scores.detach() - log_z[:, -1:].detach()).exp().masked_fill(~valid, 0)
+        return h + torch.sigmoid(self.gate(h)) * torch.stack(summaries, dim=1)
+
+
+class ParallelKT(nn.Module):
+    """Both variants share the entire sequence, fusion and prediction pipeline."""
+
+    def __init__(self, emb_dim, input_size, num_layers, dropout_prob, d_state,
+                 *, difficulty, ques_cont=None, d_conv=4, expand=2, backend="cuda"):
+        super().__init__()
+        if emb_dim != input_size or num_layers < 1:
+            raise ValueError("Use a common feature dimension and at least one Mamba layer")
+        beta = torch.as_tensor(difficulty, dtype=torch.float32).detach()
+        if beta.ndim != 1 or beta.numel() < 2 or not ((beta >= 0) & (beta <= 1)).all():
+            raise ValueError("Expected training-only difficulty scores in [0, 1] at IDs 0..Q")
+        num_questions = beta.numel() - 1
+        self.register_buffer("question_difficulty", beta.clone())
+        self.qa_emb = nn.Embedding(2 * num_questions + 1, emb_dim, padding_idx=0)
+        self.input_norm = nn.Sequential(nn.Dropout(dropout_prob), nn.LayerNorm(emb_dim))
+        if ques_cont is not None:
+            content = torch.as_tensor(ques_cont, dtype=torch.float32).detach()
+            if content.ndim != 2 or content.size(0) != num_questions + 1:
+                raise ValueError("Content and difficulty must use the same question IDs 0..Q")
+            self.fusion_fc = nn.Linear(emb_dim + content.size(1), emb_dim)
+            self.diff_emb = nn.Linear(1, emb_dim)
+        else:
+            content = None
+            self.q_emb = nn.Embedding(num_questions + 1, emb_dim, padding_idx=0)
+        self.register_buffer("ques_cont", content, persistent=False)
+        self.mamba_layers = nn.ModuleList(
+            ExBimamba(emb_dim, d_state, d_conv, expand, backend) for _ in range(num_layers)
+        )
+        self.gru = AdaptiveGRU(emb_dim, emb_dim)
+        self.interaction_gate = FeatureGate(emb_dim)
+        self.mix = FeatureGate(emb_dim)
+        self.ffn = nn.Sequential(
+            nn.Linear(emb_dim, emb_dim * 4), nn.ReLU(), nn.Dropout(dropout_prob),
+            nn.Linear(emb_dim * 4, emb_dim),
+        )
+        self.output_norm = nn.LayerNorm(emb_dim)
+        self.summary = PrefixAttention(emb_dim)
+        self.fc = nn.Linear(emb_dim, num_questions)
         self.last_q_diff = None
 
-    def forward(self, qa, q):  # shape of input: [batch_size, length, 2q ]
-        q_emb = self.q_emb(q)
-        qa_emb = self.qa_emb(qa)  # [BS,L,256]
-        q_cont = self.ques_cont[q]  # [BS,L,768]
+    @property
+    def last_attn(self):
+        return self.summary.last_attn
 
-        '''Early fusion'''
-        item_emb = self.fusion_fc(torch.cat((qa_emb, q_cont), dim=-1))  # [BS,L,1024]
+    def forward(self, qa, q):
+        # Internal question IDs are 1..Q. Right padding is zero in both tensors.
+        valid = q.ne(0)
+        padding = ~valid.unsqueeze(-1)
+        x = self.qa_emb(qa)
+        beta = self.question_difficulty[q]
+        self.last_q_diff = beta.detach()
+        if self.ques_cont is not None:
+            x = self.fusion_fc(torch.cat((x, self.ques_cont[q]), dim=-1))
+            difficulty = self.diff_emb(beta.unsqueeze(-1))
+        else:
+            difficulty = (1 - beta.unsqueeze(-1)) * self.q_emb(q)
+        response = self.input_norm(x).masked_fill(padding, 0)
+        difficulty = difficulty.masked_fill(padding, 0)
 
-        item_emb = self.dropout(item_emb)
-        item_emb = self.LayerNorm(item_emb)
+        local = self.gru(response, valid)
+        for layer in self.mamba_layers:
+            response, difficulty = layer(response, difficulty)
+            response = response.masked_fill(padding, 0)
+            difficulty = difficulty.masked_fill(padding, 0)
 
-        '''Rasch diff'''
-        difficulty = torch.tensor([self.question_difficulty.get(str(int(q_id)), 0.5) for q_id in q.view(-1)],
-                                  dtype=torch.float32)
-        q_diff = difficulty.view(q.size(0), q.size(1), 1).to(q_emb.device)
-        # q_diff_emb = (1 - q_diff) * q_emb
-        q_diff_emb = self.diff_emb(q_diff)
-
-        '''AdptiveGRU'''
-        logit_gru = self.gru(item_emb)  # [bs, L, emb_dim]
-
-        '''Parallel Mamba'''
-        for i in range(self.num_layers):
-            logit_hidd, logit_diff = self.mamba_layers[i](item_emb, q_diff_emb)  # [bs, L, emb_dim]
-
-
-
-
-        interaction = torch.matmul(logit_hidd, logit_diff.transpose(-1, -2))  # [B,L,L]
-        interaction = torch.softmax(interaction, dim=-1)
-        cross_info = torch.matmul(interaction, logit_diff)  # [B,L,D]
-        logit_hidd = logit_hidd + cross_info  # 残差融合
-
-        logit = self.mix(logit_hidd, logit_diff, logit_gru)
-
-        # summary = torch.mean(logit, dim=1, keepdim=True)  # [B,1,D]
-        attn_weights = self.summary_attn(logit)  # [B,L,1]
-        summary = torch.sum(attn_weights * logit, dim=1, keepdim=True)  # [B,1,D]
-        gate = torch.sigmoid(self.summary_gate(logit))  # [B,L,D]
-        logit = logit + gate * summary
-
-        res = self.fc(logit)  # [BS,L,]
-
-        # ===== for visualization =====
-        self.last_attn = attn_weights.squeeze(-1).detach()   # [B,L]
-        self.last_q_diff = q_diff.squeeze(-1).detach()       # [B,L]
-
-        return res
+        fused = self.interaction_gate(response, difficulty)
+        mixed = self.mix(fused, local)
+        h = self.output_norm(mixed + self.ffn(mixed)).masked_fill(padding, 0)
+        # The shifted objective selects q[t+1] and applies BCEWithLogitsLoss.
+        return self.fc(self.summary(h, valid)).masked_fill(padding, 0)
 
 
-class MambaLayer(nn.Module):
-    def __init__(self, d_model, d_state, dropout, num_layers):
-        super().__init__()
-        self.num_layers = num_layers
+class MambaCont(ParallelKT):
+    """MCKT with frozen, precomputed exercise text vectors."""
 
-        # Use BiMamba
-        self.bimamba = ExBimamba(d_model=d_model, d_state=d_state)
-
-        self.dropout = nn.Dropout(dropout)
-        self.LayerNorm = nn.LayerNorm(d_model, eps=1e-12)
-        self.ffn = FeedForward(d_model=d_model, inner_size=d_model * 4, dropout=dropout)
-
-    def forward(self, input_tensor, q_diff_emb):
-        # Use BiMambaEncoder for modeling
-        hidd_out, diff_out = self.bimamba(input_tensor, q_diff_emb)
-        if self.num_layers == 1:  # one layer without residual connection
-            hidd_out = self.LayerNorm(self.dropout(hidd_out))
-            diff_out = self.LayerNorm(self.dropout(diff_out))
-        else:  # stacked layers with residual connections
-            hidd_out = self.LayerNorm(self.dropout(hidd_out) + input_tensor)
-            diff_out = self.LayerNorm(self.dropout(diff_out) + q_diff_emb)
-        hidd_out = self.ffn(hidd_out)
-        diff_out = self.ffn(diff_out)
-        return hidd_out, diff_out
-
-
-class MixingLayer(nn.Module):
-    def __init__(self, emb_dim):
-        super(MixingLayer, self).__init__()
-        # Learnable weights for fusion
-        self.weight_raw = nn.Parameter(torch.tensor([0.3, 0.1, 0.6]))
-
-        # Optional transformation layer
-        self.linear = nn.Linear(emb_dim, emb_dim, bias=True)
-
-    def forward(self, hidd_out, diff_out, gru_out):
-        # Weighted sum of the three branches
-        weights = torch.softmax(self.weight_raw, dim=0)
-        z0 = weights[0] * hidd_out + weights[1] * diff_out + weights[2] * gru_out
-
-        # Linear transformation
-        z_hat = self.linear(z0)  # [B, L, D]
-        return z_hat
-
-class FeedForward(nn.Module):
-    def __init__(self, d_model, inner_size, dropout=0.2):
-        super().__init__()
-        self.w_1 = nn.Linear(d_model, inner_size)
-        self.w_2 = nn.Linear(inner_size, d_model)
-        self.activation = nn.GELU()
-        self.dropout = nn.Dropout(dropout)
-        self.LayerNorm = nn.LayerNorm(d_model, eps=1e-12)
-
-    def forward(self, input_tensor):
-        hidden_states = self.w_1(input_tensor)
-        hidden_states = self.activation(hidden_states)
-        hidden_states = self.dropout(hidden_states)
-
-        hidden_states = self.w_2(hidden_states)
-        hidden_states = self.dropout(hidden_states)
-        hidden_states = self.LayerNorm(hidden_states + input_tensor)
-
-        return hidden_states
+    def __init__(self, emb_dim, input_size, num_layers, dropout_prob, d_state,
+                 ques_cont, *, difficulty, d_conv=4, expand=2, backend="cuda"):
+        if ques_cont is None:
+            raise ValueError("MCKT requires exercise text vectors. Use BiMamba4KT for MKT.")
+        super().__init__(emb_dim, input_size, num_layers, dropout_prob, d_state,
+                         difficulty=difficulty, ques_cont=ques_cont, d_conv=d_conv,
+                         expand=expand, backend=backend)

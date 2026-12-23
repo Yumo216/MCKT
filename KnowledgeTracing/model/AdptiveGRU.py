@@ -1,63 +1,36 @@
-import torch.nn as nn
-from KnowledgeTracing.Constant import Constants as C
-import torch.nn.functional as F
+"""Adaptive GRU, dissertation §4.1.7. The historical filename is retained."""
 
-class DilatedResBlock(nn.Module):
-    def __init__(self, dilation, channel, max_len):
-        super(DilatedResBlock, self).__init__()
-        self.dilation = dilation
-        self.channel = channel
-        self.half_channel = int(channel / 2)
-        self.max_len = max_len
+import torch
+from torch import nn
 
-        self.reduce = nn.Conv1d(channel, self.half_channel, 1)
-        self.masked = nn.Conv1d(self.half_channel, self.half_channel, 3, dilation=dilation)
-        self.increase = nn.Conv1d(self.half_channel, channel, 1)
 
-        self.reduce_norm = nn.LayerNorm(normalized_shape=channel)
-        self.masked_norm = nn.LayerNorm(normalized_shape=self.half_channel)
-        self.increase_norm = nn.LayerNorm(normalized_shape=self.half_channel)
+class AdaptiveGRU(nn.Module):
+    """The candidate and update gate of (4.28)–(4.30), without a reset gate."""
 
-    def forward(self, x):
-        y = self.reduce_norm(x.permute(0, 2, 1)).permute(0, 2, 1)
-        # y = self.reduce_norm(x)
+    def __init__(self, emb_dim, output_dim):
+        super().__init__()
+        self.candidate_x = nn.Linear(emb_dim, output_dim, bias=False)
+        self.candidate_h = nn.Linear(output_dim, output_dim, bias=False)
+        self.gate_x = nn.Linear(emb_dim, output_dim)
+        self.gate_h = nn.Linear(output_dim, output_dim, bias=False)
+        self.gate_mean = nn.Linear(emb_dim, output_dim, bias=False)
 
-        y = F.leaky_relu(x)
-        y = self.reduce(y)
+    def forward(self, x, valid):
+        # In a shifted batch, the observed T in (4.27) ends at the current t.
+        # Reusing the mean of the entire padded batch row would expose later answers.
+        mask = valid.unsqueeze(-1)
+        count = mask.cumsum(dim=1).clamp_min(1)
+        mean = x.masked_fill(~mask, 0).cumsum(dim=1) / count
+        candidate_x = self.candidate_x(x)
+        gate_x = self.gate_x(x) + self.gate_mean(mean)
+        state = x.new_zeros(x.size(0), self.candidate_h.out_features)
+        states = []
+        for t in range(x.size(1)):
+            candidate = torch.tanh(candidate_x[:, t] + self.candidate_h(state))
+            gamma = torch.sigmoid(gate_x[:, t] + self.gate_h(state))
+            state = torch.where(mask[:, t], torch.lerp(state, candidate, gamma), state)
+            states.append(state)
+        return torch.stack(states, dim=1).masked_fill(~mask, 0)
 
-        y = self.masked_norm(y.permute(0, 2, 1)).permute(0, 2, 1)
-        y = F.leaky_relu(y)
-        y = F.pad(y, pad=(2 + (self.dilation - 1) * 2, 0), mode='constant')
-        y = self.masked(y)
 
-        y = self.increase_norm(y.permute(0, 2, 1)).permute(0, 2, 1)
-        y = F.leaky_relu(y)
-        y = self.increase(y)
-
-        return x + y
-
-class AdptiveGRU(nn.Module):
-
-    def __init__(self, emb_dim, output_dim, layer_dim=2):
-
-        super(AdptiveGRU, self).__init__()
-        self.emb_dim = emb_dim
-        self.channel = emb_dim
-        self.output_dim = output_dim
-        self.max_len = C.MAX_STEP
-
-        self.dilations = [1, 2, 4, 8]
-        self.hidden_layers = nn.Sequential(
-            *[nn.Sequential(*[DilatedResBlock(d, emb_dim, self.max_len) for d in self.dilations]) for _ in
-              range(layer_dim)])
-        self.GRU = nn.GRU(emb_dim, emb_dim, batch_first=True)
-        self.final_layer = nn.Linear(emb_dim, self.output_dim)
-
-    def forward(self, x):
-        x = x.permute(0, 2, 1)
-        x = self.hidden_layers(x).permute(0, 2, 1)
-        x, _ = self.GRU(x)
-
-        x = self.final_layer(x)
-
-        return x
+AdptiveGRU = AdaptiveGRU

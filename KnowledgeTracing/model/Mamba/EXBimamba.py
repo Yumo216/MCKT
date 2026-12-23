@@ -1,36 +1,30 @@
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
+"""Two independent, forward-only Mamba streams (§4.1.5)."""
 
-from mamba_ssm.modules.mamba_simple import Mamba
+from torch import nn
 
-'''
-Copied from Mamba in Speech, the simplest BiMamba structure.
-'''
+
+def make_mamba(d_model, d_state, d_conv, expand, backend):
+    if backend == "cuda":
+        from mamba_ssm.modules.mamba_simple import Mamba
+
+        return Mamba(d_model=d_model, d_state=d_state, d_conv=d_conv, expand=expand)
+    if backend == "torch":
+        # Standalone Mamba-1 mixer, no language model or pretrained weights.
+        from transformers.models.mamba.modeling_mamba import MambaConfig, MambaMixer
+
+        config = MambaConfig(
+            hidden_size=d_model, state_size=d_state, conv_kernel=d_conv,
+            expand=expand, use_cache=False,
+        )
+        return MambaMixer(config, layer_idx=0)
+    raise ValueError(f"Unknown Mamba backend: {backend}")
 
 
 class ExBimamba(nn.Module):
-    def __init__(
-            self,
-            d_model,
-            d_state=16,
-            d_conv=4,
-            expand=2,
-            device=None,
-            dtype=None,
-    ):
-        factory_kwargs = {"device": device, "dtype": dtype}
+    def __init__(self, d_model, d_state=16, d_conv=4, expand=2, backend="cuda"):
         super().__init__()
-        self.d_model = d_model
-        self.d_state = d_state
-        self.d_conv = d_conv
-        self.expand = expand
-        self.hidd_mamba = Mamba(d_model=self.d_model, d_state=self.d_state, d_conv=self.d_conv, expand=self.expand)
-        self.diff_mamba = Mamba(d_model=self.d_model, d_state=self.d_state, d_conv=self.d_conv, expand=self.expand)
-        # self.output_proj = nn.Linear(2 * self.d_model, self.d_model)
+        self.hidd_mamba = make_mamba(d_model, d_state, d_conv, expand, backend)
+        self.diff_mamba = make_mamba(d_model, d_state, d_conv, expand, backend)
 
     def forward(self, hidden, diff):
-        hidden_out = self.hidd_mamba(hidden)  # [B, L, d_model]
-        diff_out = self.diff_mamba(diff)  # [B, L, d_model]
-
-        return hidden_out, diff_out
+        return self.hidd_mamba(hidden), self.diff_mamba(diff)

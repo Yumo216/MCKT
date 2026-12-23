@@ -1,122 +1,117 @@
+"""Train MCKT or MKT from scratch on student histories."""
+
+import argparse
+import random
 import sys
-import logging
-from datetime import datetime
-from KnowledgeTracing.model.Mamba4KT import Mamba4KT
+from pathlib import Path
+
+import numpy as np
+import torch
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from KnowledgeTracing.Constant import Constants as C
+from KnowledgeTracing.data.dataloader import getDataLoader, getDatasetPaths
+from KnowledgeTracing.evaluation.eval import evaluate, fit
 from KnowledgeTracing.model.BiMamba4KT import BiMamba4KT
 from KnowledgeTracing.model.MambaCont import MambaCont
-from KnowledgeTracing.data.dataloader import getDataLoader
-from KnowledgeTracing.Constant import Constants as C
-import json
-import torch.optim as optim
-from KnowledgeTracing.evaluation import eval
-import torch
-import numpy as np
+from content.Content_Embedder import load_content
 
 
-device_id = 0
-torch.cuda.set_device(device_id)
-sys.path.append('../')
-
-device = torch.device('cuda')
-
-print('Dataset: ' + C.DATASET + ', Learning Rate: ' + str(C.LR) + '\n')
-
-'''set random seed'''
-SEED = 2025
-torch.manual_seed(SEED)
-torch.cuda.manual_seed(SEED)
-np.random.seed(SEED)
-
-timestamp = datetime.now().strftime("%Y%m%d_%H")
-
-
-with open('../../KTDataset/XES3G5M/qid2content_emb.json', 'r', encoding='utf-8') as f:
-    qid2cont = (json.load(f))  # dict [Q, 768]
-
-ques_cont = torch.tensor([qid2cont[str(i)] for i in range(len(qid2cont))]).to(device)
-
-model_name = 'BiMamba-cont'  # "BiMamba" for 2017, "BiMamba-cont" for
-
-if model_name == "Mamba":
-    model = Mamba4KT(emb_dim=C.EMB_DIM, input_size=C.EMB_DIM, num_layers=C.MAM_LAYERS,
-                     dropout_prob=C.DROP_PRO, d_state=C.d_state, d_conv=C.d_conv,
-                     expand=C.expand).to(device)
-
-elif model_name == "BiMamba":
-    model = BiMamba4KT(emb_dim=C.EMB_DIM, input_size=C.EMB_DIM, num_layers=C.MAM_LAYERS,
-                       dropout_prob=C.DROP_PRO, d_state=C.d_state).to(device)
-
-elif model_name == "BiMamba-cont":
-    model = MambaCont(emb_dim=C.EMB_DIM, input_size=C.EMB_DIM, num_layers=C.MAM_LAYERS,
-                      dropout_prob=C.DROP_PRO, d_state=C.d_state, ques_cont=ques_cont).to(device)
-
-else:
-    raise ValueError(f"Unknown model name: {model_name}")
-
-save_path = f'../saved/{C.DATASET}_{model_name}_{timestamp}.pth'
-log_path = f'../saved/{C.DATASET}_{model_name}_{timestamp}.log'
-optimizer = optim.Adam(model.parameters(), lr=C.LR)
-
-logging.basicConfig(
-    level=logging.INFO,
-    format='[%(asctime)s] %(levelname)s: %(message)s',
-    handlers=[
-        logging.FileHandler(log_path),
-        logging.StreamHandler()
-    ]
-)
-
-#   ../saved/XES3G5M_BiMamba-cont_20250417_20.pth  ../saved/ASSIST17_BiMamba_20250623_17.pth
-model.load_state_dict(torch.load('../saved/XES3G5M_BiMamba-cont_20250417_20.pth'), strict=False)
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dataset", default=C.DATASET,
+                        choices=["ASSIST09", "ASSIST17", "EdNet", "XES3G5M", "Junyi", "POJ"])
+    parser.add_argument("--model", choices=["mkt", "mckt"])
+    parser.add_argument("--train", type=Path, help="Training/validation pool, paired with --test")
+    parser.add_argument("--test", type=Path, help="Separate held-out student histories")
+    parser.add_argument("--data", type=Path, help="Full student file to split 80/20 and then 90/10")
+    parser.add_argument("--train-ids", type=Path, help="Student IDs for --train or --data")
+    parser.add_argument("--test-ids", type=Path, help="Student IDs for --test")
+    parser.add_argument("--num-questions", type=int)
+    parser.add_argument("--id-base", type=int, choices=[0, 1], help="First raw exercise ID")
+    parser.add_argument("--content", type=Path, help="Frozen embeddings keyed by raw exercise ID")
+    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--batch-size", type=int, default=C.BATCH_SIZE)
+    parser.add_argument("--max-step", type=int, default=C.MAX_STEP)
+    parser.add_argument("--layers", type=int, default=C.MAM_LAYERS)
+    parser.add_argument("--epochs", type=int, default=C.EPOCH)
+    parser.add_argument("--patience", type=int, default=15)
+    parser.add_argument("--seed", type=int, default=2025)
+    parser.add_argument("--split-seed", type=int, default=3)
+    parser.add_argument("--checkpoint", type=Path, help="New path for the best model")
+    args = parser.parse_args(argv)
+    if args.data and (args.train or args.test or args.test_ids):
+        parser.error("--data uses an internal test split. Supply only --train-ids with it.")
+    if bool(args.train) != bool(args.test):
+        parser.error("Supply both --train and --test, or use --data")
+    if args.data:
+        args.train = args.data
+    elif args.train is None:
+        if args.dataset not in C.question:
+            parser.error("Supply --data or --train and --test for this dataset")
+        args.train, args.test = getDatasetPaths(args.dataset)
+    if args.num_questions is None:
+        args.num_questions = C.question.get(args.dataset)
+    if args.id_base is None:
+        args.id_base = {"XES3G5M": 0, "ASSIST17": 1}.get(args.dataset)
+    if args.num_questions is None or args.id_base is None:
+        parser.error("Supply --num-questions and --id-base for this dataset")
+    if args.model is None:
+        args.model = "mckt" if args.dataset in ("XES3G5M", "Junyi", "POJ") else "mkt"
+    if args.model == "mkt" and args.content is not None:
+        parser.error("Exercise text is only used by --model mckt")
+    if args.model == "mckt" and args.content is None:
+        args.content = args.train.with_name("qid2content_emb.json")
+    if args.checkpoint is not None and args.checkpoint.exists():
+        parser.error(f"Refusing to overwrite {args.checkpoint}")
+    return args
 
 
-loss_func = eval.lossFunc(C.MAX_STEP, device).to(device)
+def run(args):
+    device = torch.device(args.device)
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    train, validation, test, beta = getDataLoader(
+        args.batch_size, args.num_questions, args.max_step,
+        train_path=args.train, test_path=args.test, id_base=args.id_base,
+        train_ids_path=args.train_ids, test_ids_path=args.test_ids, seed=args.split_seed,
+    )
+    config = dict(
+        emb_dim=C.EMB_DIM, input_size=C.EMB_DIM, num_layers=args.layers,
+        dropout_prob=C.DROP_PRO, d_state=C.d_state, d_conv=C.d_conv, expand=C.expand,
+        backend="cuda" if device.type == "cuda" else "torch",
+    )
+    if args.model == "mckt":
+        used = torch.zeros(args.num_questions + 1, dtype=torch.bool)
+        for loader in (train, validation, test):
+            used[loader.dataset[..., 0]] = True
+        used[0] = False
+        content = load_content(args.content, args.num_questions, args.id_base,
+                               required_ids=used.nonzero(as_tuple=True)[0])
+        model = MambaCont(**config, difficulty=beta, ques_cont=content)
+    else:
+        model = BiMamba4KT(**config, difficulty=beta)
 
-trainLoader, validationLoader, testLoader = getDataLoader(C.BATCH_SIZE, C.QUES, C.MAX_STEP)
-
-best_auc = 0.0
-best_epoch = 0
-best_acc = 0.0
-
-patience = 15
-counter = 0
-
-optimizer = optim.Adam(model.parameters(), lr=C.LR)
-best_auc = 0
-
-for epoch in range(C.EPOCH):
-    logging.info(f"Current model: {model_name}    Using GPU: {device_id}")
-    logging.info(f"Epoch: {epoch + 1}/{C.EPOCH}")
-    model, optimizer = eval.train_epoch(model, trainLoader, optimizer, loss_func, device)
-    with torch.no_grad():
-        auc, acc = eval.test_epoch(model, validationLoader, loss_func, device)
-        if best_auc < auc:
-            best_auc = auc
-            best_acc = acc
-            best_epoch = epoch + 1
-            counter = 0
-            # save best model
-            # torch.save(model.state_dict(), save_path)
-            logging.info(f"New best AUC: {best_auc:.4f}, ACC: {best_acc:.4f} at epoch {best_epoch} (model saved).")
-        else:
-            counter += 1
-            logging.info(f"No improvement in AUC. Counter: {counter}/{patience}")
-
-        if counter >= patience:
-            logging.info(f"Early stopping triggered. No improvement for {patience} consecutive epochs.")
-            logging.info(f"Final Best AUC: {best_auc * 100:.2f}%  ACC: {best_acc * 100:.2f}%  Best epoch: {best_epoch}")
-            break
-
-    logging.info("Training finished. Evaluating on test set using the best model...")
-    logging.info(f"Loaded model from: {save_path}")
-
-model.eval()
-
-model.y_r_list = []
-model.y_d_list = []
-
-with torch.no_grad():
-    test_auc, test_acc = eval.test_epoch(model, testLoader, loss_func, device)
-    logging.info(f"[Test Result] AUC: {test_auc * 100:.2f}%  ACC: {test_acc * 100:.2f}%")
+    model.to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=C.LR)
+    print(f"{args.model.upper()} dataset={args.dataset} device={device} "
+          f"seed={args.seed} split_seed={args.split_seed} id_base={args.id_base}")
+    best_epoch = fit(model, train, validation, optimizer, device, args.epochs, args.patience)
+    if args.checkpoint is not None:
+        with args.checkpoint.open("xb") as stream:
+            torch.save({
+                "state_dict": model.state_dict(), "model": args.model, "config": config,
+                "dataset": args.dataset, "id_base": args.id_base, "best_epoch": best_epoch,
+                "seed": args.seed, "split_seed": args.split_seed,
+            }, stream)
+    metrics = evaluate(model, test, device)
+    print(f"Restored epoch {best_epoch}  test_loss={metrics['loss']:.6f} "
+          f"test_auc={metrics['auc']:.4f} test_acc={metrics['acc']:.4f} n={metrics['count']}")
+    return metrics
 
 
+if __name__ == "__main__":
+    run(parse_args())
